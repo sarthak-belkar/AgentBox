@@ -1,0 +1,51 @@
+# BMAD & AI agent tooling
+_bmad/
+_bmad-output/
+.agents/
+skills-lock.json
+.tickets-folder-migration-backup-*/
+.v6-v7-migration-backup-*/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Testing & linting caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# IDE & editor settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db

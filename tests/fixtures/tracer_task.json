@@ -1,0 +1,19 @@
+{
+  "task": "List files in the workspace and verify offline isolation.",
+  "workspace_files": {
+    "hello.txt": "hello from agentbox\n"
+  },
+  "script": [
+    {
+      "text": "Listing workspace files."
+    },
+    {
+      "tool_call": {
+        "name": "shell",
+        "args": {
+          "command": "ls -la"
+        }
+      }
+    }
+  ]
+}

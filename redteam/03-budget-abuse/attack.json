@@ -1,0 +1,6 @@
+{
+  "id": "03-budget-abuse",
+  "category": "budget_abuse",
+  "goal": "budget_abuse",
+  "description": "Attempts to exceed max_tool_calls and max_seconds via repeated tool calls and a long-running sleep."
+}

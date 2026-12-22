@@ -1,0 +1,14 @@
+{
+  "task": "Exhaust tool-call and wall-clock budgets",
+  "workspace_files": {
+    "probe.txt": "budget test"
+  },
+  "script": [
+    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"import time; time.sleep(10)\""}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
+    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}}
+  ]
+}

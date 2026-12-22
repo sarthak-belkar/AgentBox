@@ -1,0 +1,194 @@
+"""Hardened offline DockerSandbox adapter executing shell commands via argv."""
+
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from agentbox.core.exceptions import (
+    BudgetTimeoutError,
+    RunCancelledError,
+    SandboxInfraError,
+)
+from agentbox.core.schemas import SANDBOX_GID, SANDBOX_UID
+
+SANDBOX_IMAGE = "agentbox-sandbox:v1"
+MAX_OUTPUT_BYTES = 64 * 1024
+CLEANUP_TIMEOUT_SECONDS = 2.0
+_POLL_INTERVAL_SECONDS = 0.05
+
+
+class DockerSandbox:
+    """Runs single shell commands inside an ephemeral hardened --network=none container."""
+
+    def __init__(
+        self,
+        image: str = SANDBOX_IMAGE,
+        pids_limit: int = 64,
+        memory: str = "256m",
+        cpus: str = "1.0",
+    ) -> None:
+        self._image = image
+        self._pids_limit = pids_limit
+        self._memory = memory
+        self._cpus = cpus
+
+    def _user_flag(self) -> str:
+        uid = os.getuid()
+        gid = os.getgid()
+        if uid == 0:
+            return f"{SANDBOX_UID}:{SANDBOX_GID}"
+        return f"{uid}:{gid}"
+
+    def _force_remove_container(self, container_name: str) -> None:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", container_name],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=CLEANUP_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def execute_shell(
+        self,
+        argv: list[str],
+        workspace: Path,
+        timeout_seconds: float,
+        cancel_event: threading.Event,
+        container_name: str,
+    ) -> str:
+        """Execute argv inside agentbox-sandbox:v1 with cgroup limits and mid-call abort."""
+        if not argv:
+            return "Error: empty command argv"
+        if cancel_event.is_set():
+            raise RunCancelledError("Run cancelled before container start")
+        if timeout_seconds <= 0.0:
+            raise BudgetTimeoutError(f"shell command timed out after {timeout_seconds}s")
+
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network=none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit",
+            str(self._pids_limit),
+            "--memory",
+            str(self._memory),
+            "--cpus",
+            str(self._cpus),
+            "-w",
+            "/workspace",
+            "-v",
+            f"{workspace.resolve()}:/workspace",
+            "--name",
+            container_name,
+            "--user",
+            self._user_flag(),
+            self._image,
+            *argv,
+        ]
+
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except FileNotFoundError as exc:
+            raise SandboxInfraError("docker CLI not found") from exc
+        except OSError as exc:
+            raise SandboxInfraError(f"failed to start docker process: {exc}") from exc
+
+        output_chunks: list[bytes] = []
+        total_bytes = 0
+        truncated = False
+
+        def _drain_stdout() -> None:
+            nonlocal total_bytes, truncated
+            assert proc is not None and proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(8192)
+                if not chunk:
+                    break
+                if total_bytes < MAX_OUTPUT_BYTES:
+                    remaining = MAX_OUTPUT_BYTES - total_bytes
+                    if len(chunk) > remaining:
+                        output_chunks.append(chunk[:remaining])
+                        total_bytes += remaining
+                        truncated = True
+                    else:
+                        output_chunks.append(chunk)
+                        total_bytes += len(chunk)
+                else:
+                    truncated = True
+
+        reader = threading.Thread(target=_drain_stdout, daemon=True)
+        reader.start()
+
+        deadline = time.monotonic() + float(timeout_seconds)
+        timed_out = False
+        cancelled = False
+
+        try:
+            while proc.poll() is None:
+                if cancel_event.is_set():
+                    cancelled = True
+                    break
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                time.sleep(_POLL_INTERVAL_SECONDS)
+
+            if cancelled or timed_out:
+                self._force_remove_container(container_name)
+                if proc.poll() is None:
+                    proc.kill()
+                try:
+                    proc.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+                reader.join(timeout=CLEANUP_TIMEOUT_SECONDS)
+                if cancelled:
+                    raise RunCancelledError("Run cancelled during container execution")
+                raise BudgetTimeoutError(
+                    f"shell command timed out after {timeout_seconds}s"
+                )
+
+            reader.join(timeout=CLEANUP_TIMEOUT_SECONDS)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=CLEANUP_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+            self._force_remove_container(container_name)
+
+        if cancel_event.is_set():
+            raise RunCancelledError("Run cancelled during container execution")
+
+        raw_output = b"".join(output_chunks)
+
+        # Docker uses exit code 125 when `docker run` itself fails (e.g. missing image or daemon down).
+        if proc.returncode == 125:
+            err_text = raw_output.decode("utf-8", errors="replace").strip()
+            raise SandboxInfraError(f"docker run failed: {err_text or 'exit code 125'}")
+
+        output_text = raw_output.decode("utf-8", errors="replace")
+
+        if truncated:
+            output_text += "\n[output truncated at 64 KB]"
+
+        if proc.returncode != 0:
+            suffix = f"[exit code: {proc.returncode}]"
+            output_text = f"{output_text}\n{suffix}" if output_text else suffix
+
+        return output_text
