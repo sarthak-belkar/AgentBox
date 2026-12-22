@@ -10,11 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from agentbox.adapters.approval import StdinApprovalPrompter
+from agentbox.adapters.dashboard import run_dashboard
 from agentbox.adapters.docker_sandbox import DockerSandbox
 from agentbox.adapters.host_fs import HostWorkspaceStore
+from agentbox.adapters.live_sink import LiveJsonlSink
 from agentbox.adapters.scripted_model import ScriptedModel
 from agentbox.core.exceptions import AgentBoxError, ConfigValidationError
 from agentbox.core.policy import load_policy
+from agentbox.core.ports import RunObserver
 from agentbox.core.runner import AgentRunner
 from agentbox.core.schemas import PolicyConfig
 from agentbox.core.trace import write_error_trace
@@ -95,6 +98,7 @@ def _run_single_agent(
     interactive: bool,
     prompt_lock: threading.Lock,
     cancel_event: threading.Event,
+    observer: RunObserver | None = None,
 ) -> str:
     """Execute one agent task with its own model, sandbox, workspace, and trace."""
     runner_entered = False
@@ -108,6 +112,7 @@ def _run_single_agent(
             approval_prompter=prompter,
             cancel_event=cancel_event,
             workspace_store_factory=HostWorkspaceStore,
+            observer=observer,
         )
         runner_entered = True
         return runner.run(
@@ -146,10 +151,24 @@ def _build_parser() -> argparse.ArgumentParser:
     mode_group = run_parser.add_mutually_exclusive_group()
     mode_group.add_argument("--interactive", action="store_true", help="Enable interactive approvals")
     mode_group.add_argument("--non-interactive", action="store_true", help="Disable interactive approvals")
+    run_parser.add_argument("--live", action="store_true", help="Stream live trace events for the dashboard")
+    run_parser.add_argument(
+        "--live-dir",
+        default=".agentbox-live",
+        help="Directory for live JSONL event streams (default: .agentbox-live)",
+    )
 
     redteam_parser = subparsers.add_parser("redteam", help="Run red-team attack suite sequentially")
     redteam_parser.add_argument("--dir", required=True, help="Directory containing attack subdirectories")
     redteam_parser.add_argument("--out", required=True, help="Path to write redteam_results.json")
+
+    dash_parser = subparsers.add_parser("dashboard", help="Start read-only live observability web dashboard")
+    dash_parser.add_argument("--port", type=int, default=8765, help="Port to bind on 127.0.0.1 (default: 8765)")
+    dash_parser.add_argument(
+        "--live-dir",
+        default=".agentbox-live",
+        help="Directory to watch for live JSONL event streams (default: .agentbox-live)",
+    )
     return parser
 
 
@@ -163,9 +182,17 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         code = int(exc.code) if isinstance(exc.code, int) else 2
-        if code != 0 and fallback_outs and (not raw_argv or raw_argv[0] != "redteam"):
+        if code != 0 and fallback_outs and (not raw_argv or raw_argv[0] not in ("redteam", "dashboard")):
             _write_error_traces(fallback_outs)
         return code
+
+    if args.command == "dashboard":
+        try:
+            run_dashboard(live_dir=Path(args.live_dir), host="127.0.0.1", port=args.port)
+            return 0
+        except OSError as exc:
+            print(f"Error starting dashboard: {exc}", file=sys.stderr)
+            return 1
 
     if args.command == "redteam":
         if not args.dir or not args.out:
@@ -228,6 +255,7 @@ def main(argv: list[str] | None = None) -> int:
             loaded_runs.append((task_data, model, out_path))
         policy = load_policy(Path(args.policy))
         interactive = _resolve_interactive(args, len(pairs))
+        observer: RunObserver | None = LiveJsonlSink(Path(args.live_dir)) if args.live else None
 
         cancel_event = threading.Event()
         prompt_lock = threading.Lock()
@@ -257,6 +285,7 @@ def main(argv: list[str] | None = None) -> int:
                         interactive,
                         prompt_lock,
                         cancel_event,
+                        observer,
                     ): out_path
                     for task_data, model, out_path in loaded_runs
                 }

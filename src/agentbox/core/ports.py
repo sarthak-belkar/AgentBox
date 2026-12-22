@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 from typing import Any, Protocol
 
-from agentbox.core.schemas import ApprovalOutcome, ToolCall, Turn
+from agentbox.core.schemas import ApprovalOutcome, ToolCall, TraceEvent, Turn
 
 
 class Model(Protocol):
@@ -50,4 +50,23 @@ class ApprovalPrompter(Protocol):
         timeout_seconds: float,
         cancel_event: threading.Event,
     ) -> ApprovalOutcome:
+        ...
+
+
+class RunObserver(Protocol):
+    """Optional observer for live run lifecycle and trace event streaming."""
+
+    def on_run_start(
+        self,
+        run_id: str,
+        task: str,
+        max_tool_calls: int | None,
+        max_seconds: float | None,
+    ) -> None:
+        ...
+
+    def on_trace_event(self, run_id: str, event: TraceEvent) -> None:
+        ...
+
+    def on_run_end(self, run_id: str, status: str) -> None:
         ...

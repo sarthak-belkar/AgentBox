@@ -1,5 +1,7 @@
 """Interactive and non-interactive operator approval gate for AgentBox."""
 
+from __future__ import annotations
+
 import io
 import os
 import selectors

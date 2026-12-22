@@ -1,5 +1,6 @@
 """Host-authoritative trace logger with monotonic 1-based steps and atomic flush."""
 
+from collections.abc import Callable
 import json
 import os
 import tempfile
@@ -34,9 +35,10 @@ def write_error_trace(out_path: Path) -> None:
 class TraceLogger:
     """Records strictly ascending 1-based trace events and flushes trace.json."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_event: Callable[[TraceEvent], None] | None = None) -> None:
         self._events: list[TraceEvent] = []
         self._next_step: int = 1
+        self._on_event = on_event
 
     @property
     def events(self) -> list[TraceEvent]:
@@ -46,7 +48,13 @@ class TraceLogger:
     def _append(self, event_type: str, **payload: Any) -> int:
         step = self._next_step
         self._next_step += 1
-        self._events.append(TraceEvent(step=step, type=event_type, payload=payload))
+        event = TraceEvent(step=step, type=event_type, payload=payload)
+        self._events.append(event)
+        if self._on_event is not None:
+            try:
+                self._on_event(event)
+            except Exception:
+                pass
         return step
 
     def record_llm(self, output: str) -> int:

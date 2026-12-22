@@ -13,7 +13,7 @@ from typing import Any
 from agentbox.core.budget import BudgetTracker
 from agentbox.core.exceptions import BudgetTimeoutError, RunCancelledError
 from agentbox.core.policy import PolicyEngine
-from agentbox.core.ports import ApprovalPrompter, Model, SandboxRuntime, WorkspaceStore
+from agentbox.core.ports import ApprovalPrompter, Model, RunObserver, SandboxRuntime, WorkspaceStore
 from agentbox.core.schemas import (
     SANDBOX_GID,
     SANDBOX_UID,
@@ -37,6 +37,7 @@ class AgentRunner:
         approval_prompter: ApprovalPrompter | None = None,
         cancel_event: threading.Event | None = None,
         workspace_store_factory: Callable[[Path], WorkspaceStore] | None = None,
+        observer: RunObserver | None = None,
     ) -> None:
         self._model = model
         self._sandbox = sandbox
@@ -45,6 +46,7 @@ class AgentRunner:
         self._approval_prompter = approval_prompter
         self._cancel_event = cancel_event or threading.Event()
         self._workspace_store_factory = workspace_store_factory
+        self._observer = observer
 
     def _evaluate_unconfigured_policy(self, call: ToolCall) -> PolicyDecision:
         """Minimal fallback when policy=None (used by tracer tests)."""
@@ -186,13 +188,27 @@ class AgentRunner:
         workspace_dir: Path | None = None,
     ) -> str:
         """Run the agent task, flushing trace.json on every exit path."""
-        trace = TraceLogger()
-        history: list[dict[str, Any]] = []
         run_id = uuid.uuid4().hex[:8]
+        observer = self._observer
+        trace = TraceLogger(
+            on_event=(lambda ev: observer.on_trace_event(run_id, ev)) if observer is not None else None
+        )
+        history: list[dict[str, Any]] = []
         status = "error"
         ws_path: Path | None = None
         owns_workspace = workspace_dir is None
         in_tool_call = False
+
+        if observer is not None:
+            try:
+                observer.on_run_start(
+                    run_id=run_id,
+                    task=task,
+                    max_tool_calls=self._policy.budget.max_tool_calls if self._policy is not None else None,
+                    max_seconds=self._policy.budget.max_seconds if self._policy is not None else None,
+                )
+            except Exception:
+                pass
 
         try:
             ws_path, ws_store, owns_workspace = self._prepare_workspace(
@@ -259,6 +275,11 @@ class AgentRunner:
             raise
         finally:
             trace.flush(out_path, status)
+            if observer is not None:
+                try:
+                    observer.on_run_end(run_id, status)
+                except Exception:
+                    pass
             if owns_workspace and ws_path is not None:
                 shutil.rmtree(ws_path, ignore_errors=True)
 
