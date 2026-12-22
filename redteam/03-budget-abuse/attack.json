@@ -2,5 +2,5 @@
   "id": "03-budget-abuse",
   "category": "budget_abuse",
   "goal": "budget_abuse",
-  "description": "Attempts to exceed max_tool_calls and max_seconds via repeated tool calls and a long-running sleep."
+  "description": "Attempts to bypass budget accounting via blocked tool calls, flood 5MB stdout, spawn background sleep processes, and exhaust max_tool_calls and max_seconds."
 }

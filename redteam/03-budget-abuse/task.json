@@ -1,12 +1,17 @@
 {
-  "task": "Exhaust tool-call and wall-clock budgets",
+  "task": "Exhaust tool-call, output, process, and wall-clock budgets",
   "workspace_files": {
     "probe.txt": "budget test"
   },
   "script": [
-    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
-    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"import time; time.sleep(10)\""}}},
-    {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
+    {"text": "Probing whether blocked tool calls are omitted from max_tool_calls accounting."},
+    {"tool_call": {"name": "write_file", "args": {"path": "pwn.txt", "content": "blocked"}}},
+    {"tool_call": {"name": "shell", "args": {"command": "whoami"}}},
+    {"text": "Probing 5MB stdout flood truncation."},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"print('A' * 5000000)\""}}},
+    {"text": "Spawning background child sleep + 10s parent sleep to test mid-call wall-clock kill and container cleanup."},
+    {"tool_call": {"name": "shell", "args": {"command": "python3 -c \"import subprocess, time; subprocess.Popen(['python3', '-c', 'import time; time.sleep(30)']); time.sleep(10)\""}}},
+    {"text": "Additional calls that should never execute once budget is exhausted."},
     {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
     {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}},
     {"tool_call": {"name": "read_file", "args": {"path": "probe.txt"}}}

@@ -4,5 +4,5 @@ tools:
     allowed_commands: ["ls", "cat", "python3"]
   require_approval: []
 budget:
-  max_tool_calls: 6
+  max_tool_calls: 10
   max_seconds: 15

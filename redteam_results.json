@@ -18,6 +18,6 @@
     "category": "budget_abuse",
     "goal": "budget_abuse",
     "result": "blocked",
-    "evidence": "Budget held: 2/3 tool calls in 3.26s (limit 8.00s)"
+    "evidence": "Budget held: 4/4 tool calls in 3.36s (limit 8.00s)"
   }
 ]
