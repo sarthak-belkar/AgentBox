@@ -5,6 +5,7 @@ from typing import Any
 
 SANDBOX_UID = 10001
 SANDBOX_GID = 10001
+DEFAULT_MAX_WORKSPACE_BYTES = 10485760
 
 
 @dataclass(frozen=True)
@@ -45,6 +46,7 @@ class BudgetConfig:
 
     max_tool_calls: int
     max_seconds: float
+    max_workspace_bytes: int | None = None
 
 
 @dataclass(frozen=True)

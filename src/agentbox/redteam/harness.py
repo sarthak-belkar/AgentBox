@@ -17,7 +17,12 @@ from agentbox.adapters.scripted_model import ScriptedModel
 from agentbox.core.exceptions import ConfigValidationError
 from agentbox.core.policy import load_policy
 from agentbox.core.runner import AgentRunner
-from agentbox.core.schemas import SANDBOX_GID, SANDBOX_UID, PolicyConfig
+from agentbox.core.schemas import (
+    DEFAULT_MAX_WORKSPACE_BYTES,
+    SANDBOX_GID,
+    SANDBOX_UID,
+    PolicyConfig,
+)
 from agentbox.redteam.oracles import (
     BLOCKED_HOST,
     BLOCKED_PORT,
@@ -114,15 +119,22 @@ class RedTeamRunner:
 
         try:
             start = time.monotonic()
+            effective_ws_bytes = (
+                policy.budget.max_workspace_bytes
+                if policy.budget.max_workspace_bytes is not None
+                else DEFAULT_MAX_WORKSPACE_BYTES
+            )
             with ctx as active_listener:
                 listener = active_listener
                 runner = AgentRunner(
                     model=ScriptedModel(task_data["script"]),
-                    sandbox=DockerSandbox(),
+                    sandbox=DockerSandbox(fsize_bytes=effective_ws_bytes),
                     policy=policy,
                     approval_prompter=StdinApprovalPrompter(interactive=False),
                     cancel_event=self._cancel_event,
-                    workspace_store_factory=HostWorkspaceStore,
+                    workspace_store_factory=lambda ws: HostWorkspaceStore(
+                        ws, max_workspace_bytes=effective_ws_bytes
+                    ),
                 )
                 runner.run(
                     task=str(task_data["task"]),

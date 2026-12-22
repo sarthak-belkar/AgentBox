@@ -19,8 +19,9 @@ from agentbox.core.exceptions import AgentBoxError, ConfigValidationError
 from agentbox.core.policy import load_policy
 from agentbox.core.ports import RunObserver
 from agentbox.core.runner import AgentRunner
-from agentbox.core.schemas import PolicyConfig
+from agentbox.core.schemas import DEFAULT_MAX_WORKSPACE_BYTES, PolicyConfig
 from agentbox.core.trace import write_error_trace
+from agentbox.policy.audit import audit_policy, format_audit_json, format_audit_text
 from agentbox.redteam.harness import RedTeamRunner
 
 
@@ -103,7 +104,12 @@ def _run_single_agent(
     """Execute one agent task with its own model, sandbox, workspace, and trace."""
     runner_entered = False
     try:
-        sandbox = DockerSandbox()
+        effective_ws_bytes = (
+            policy.budget.max_workspace_bytes
+            if policy.budget.max_workspace_bytes is not None
+            else DEFAULT_MAX_WORKSPACE_BYTES
+        )
+        sandbox = DockerSandbox(fsize_bytes=effective_ws_bytes)
         prompter = StdinApprovalPrompter(interactive=interactive, lock=prompt_lock)
         runner = AgentRunner(
             model=model,
@@ -111,7 +117,9 @@ def _run_single_agent(
             policy=policy,
             approval_prompter=prompter,
             cancel_event=cancel_event,
-            workspace_store_factory=HostWorkspaceStore,
+            workspace_store_factory=lambda ws: HostWorkspaceStore(
+                ws, max_workspace_bytes=effective_ws_bytes
+            ),
             observer=observer,
         )
         runner_entered = True
@@ -169,6 +177,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=".agentbox-live",
         help="Directory to watch for live JSONL event streams (default: .agentbox-live)",
     )
+
+    audit_parser = subparsers.add_parser("audit-policy", help="Audit policy.yaml for interpreter and budget risks")
+    audit_parser.add_argument("--policy", required=True, help="Path to policy.yaml")
+    audit_parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON report")
     return parser
 
 
@@ -182,15 +194,48 @@ def main(argv: list[str] | None = None) -> int:
         args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         code = int(exc.code) if isinstance(exc.code, int) else 2
-        if code != 0 and fallback_outs and (not raw_argv or raw_argv[0] not in ("redteam", "dashboard")):
+        if code != 0 and fallback_outs and (
+            not raw_argv or raw_argv[0] not in ("redteam", "dashboard", "audit-policy")
+        ):
             _write_error_traces(fallback_outs)
         return code
 
+    if args.command == "audit-policy":
+        if not args.policy or not args.policy.strip():
+            print("Error: --policy must be a non-empty file path", file=sys.stderr)
+            return 1
+        try:
+            report = audit_policy(Path(args.policy))
+            output = format_audit_json(report) if args.as_json else format_audit_text(report)
+            sys.stdout.write(output)
+            return 0
+        except AgentBoxError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Unexpected error: {exc}", file=sys.stderr)
+            return 1
+
     if args.command == "dashboard":
+        if args.port == 9999:
+            print(
+                "Error: port 9999 is reserved for the red-team blocked-host listener",
+                file=sys.stderr,
+            )
+            return 2
+        if args.port < 1 or args.port > 65535:
+            print(
+                f"Error: --port must be between 1 and 65535 (got {args.port})",
+                file=sys.stderr,
+            )
+            return 2
+        if not args.live_dir or not args.live_dir.strip():
+            print("Error: --live-dir must be a non-empty directory path", file=sys.stderr)
+            return 2
         try:
             run_dashboard(live_dir=Path(args.live_dir), host="127.0.0.1", port=args.port)
             return 0
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(f"Error starting dashboard: {exc}", file=sys.stderr)
             return 1
 
@@ -233,6 +278,11 @@ def main(argv: list[str] | None = None) -> int:
     if any(not t for t in raw_tasks) or any(not o for o in raw_outs):
         _write_error_traces(valid_out_paths)
         print("Error: --task and --out must be non-empty file paths", file=sys.stderr)
+        return 2
+
+    if not args.live_dir or not args.live_dir.strip():
+        _write_error_traces(valid_out_paths)
+        print("Error: --live-dir must be a non-empty directory path", file=sys.stderr)
         return 2
 
     if len(raw_tasks) != len(raw_outs) or len(raw_tasks) == 0:

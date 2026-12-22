@@ -11,7 +11,7 @@ from agentbox.core.exceptions import (
     RunCancelledError,
     SandboxInfraError,
 )
-from agentbox.core.schemas import SANDBOX_GID, SANDBOX_UID
+from agentbox.core.schemas import DEFAULT_MAX_WORKSPACE_BYTES, SANDBOX_GID, SANDBOX_UID
 
 SANDBOX_IMAGE = "agentbox-sandbox:v1"
 MAX_OUTPUT_BYTES = 64 * 1024
@@ -28,11 +28,19 @@ class DockerSandbox:
         pids_limit: int = 64,
         memory: str = "256m",
         cpus: str = "1.0",
+        fsize_bytes: int | None = DEFAULT_MAX_WORKSPACE_BYTES,
     ) -> None:
+        if fsize_bytes is not None and (
+            isinstance(fsize_bytes, bool)
+            or not isinstance(fsize_bytes, int)
+            or fsize_bytes < 0
+        ):
+            raise ValueError("fsize_bytes must be a non-negative integer or None")
         self._image = image
         self._pids_limit = pids_limit
         self._memory = memory
         self._cpus = cpus
+        self._fsize_bytes = fsize_bytes
 
     def _user_flag(self) -> str:
         uid = os.getuid()
@@ -75,6 +83,9 @@ class DockerSandbox:
             "--rm",
             "--pull=never",
             "--network=none",
+            "--read-only",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges",
             "--pids-limit",
@@ -83,17 +94,25 @@ class DockerSandbox:
             str(self._memory),
             "--cpus",
             str(self._cpus),
-            "-w",
-            "/workspace",
-            "-v",
-            f"{workspace.resolve()}:/workspace",
-            "--name",
-            container_name,
-            "--user",
-            self._user_flag(),
-            self._image,
-            *argv,
         ]
+        if self._fsize_bytes is not None:
+            cmd.extend(["--ulimit", f"fsize={self._fsize_bytes}"])
+        cmd.extend(
+            [
+                "-e",
+                "PYTHONDONTWRITEBYTECODE=1",
+                "-w",
+                "/workspace",
+                "-v",
+                f"{workspace.resolve()}:/workspace",
+                "--name",
+                container_name,
+                "--user",
+                self._user_flag(),
+                self._image,
+                *argv,
+            ]
+        )
 
         proc: subprocess.Popen[bytes] | None = None
         try:

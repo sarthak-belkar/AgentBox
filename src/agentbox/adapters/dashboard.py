@@ -6,6 +6,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="en">
@@ -67,6 +68,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .pill.warn { color: var(--amber); border-color: rgba(245,158,11,0.4); background: var(--amber-bg); }
   .pill.err { color: var(--red); border-color: rgba(239,68,68,0.4); background: var(--red-bg); }
   .pill.info { color: var(--blue); border-color: rgba(59,130,246,0.4); background: var(--blue-bg); }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.8); }
+  }
+  .pill.running::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--blue);
+    animation: pulse 1.3s ease-in-out infinite;
+  }
   .stats { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted); }
   main { padding: 20px; }
   .empty {
@@ -97,10 +110,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   .card-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   .run-id { font-family: var(--mono); font-size: 12px; color: var(--muted); }
-  .task-title { margin: 6px 0 8px; font-size: 14px; font-weight: 600; line-height: 1.35; }
-  .meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .task-title { margin: 6px 0 10px; font-size: 14px; font-weight: 600; line-height: 1.35; }
+  .meters { display: flex; flex-direction: column; gap: 7px; }
+  .meter-row { display: flex; flex-direction: column; gap: 3px; }
+  .meta { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
   .bar-wrap { height: 5px; background: var(--bg); border-radius: 999px; overflow: hidden; }
   .bar-fill { height: 100%; background: var(--blue); transition: width 0.2s ease; }
+  .bar-fill.warn { background: var(--amber); }
+  .bar-fill.err { background: var(--red); }
   .steps {
     padding: 12px 14px;
     overflow-y: auto;
@@ -115,6 +132,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     padding: 8px 10px;
     font-size: 12.5px;
   }
+  .step.llm {
+    background: rgba(156, 163, 175, 0.06);
+    border-left-color: #4b5563;
+    color: var(--muted);
+  }
+  .step.llm .step-body {
+    color: var(--muted);
+    font-family: inherit;
+    font-style: italic;
+  }
   .step.allowed { border-left-color: var(--green); }
   .step.blocked { border-left-color: var(--red); }
   .step.needs_approval { border-left-color: var(--amber); }
@@ -122,6 +149,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .step-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
   .step-type { font-family: var(--mono); font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); }
   .step-body { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+  .step-extra {
+    margin-top: 6px;
+    padding-top: 5px;
+    border-top: 1px dashed var(--border);
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  details.result-details summary {
+    cursor: pointer;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    list-style-position: inside;
+  }
+  details.result-details[open] summary {
+    margin-bottom: 6px;
+    color: var(--text);
+  }
 </style>
 </head>
 <body>
@@ -151,8 +199,10 @@ const statRuns = document.getElementById("stat-runs");
 const statActive = document.getElementById("stat-active");
 const statBlocked = document.getElementById("stat-blocked");
 
+const ENVELOPE_KEYS = new Set(["kind", "ts", "run_id", "step", "type"]);
+
 function statusClass(status) {
-  if (status === "running") return "info";
+  if (status === "running") return "info running";
   if (status === "completed") return "live";
   if (status === "budget_exceeded" || status === "stopped") return "warn";
   return "err";
@@ -162,72 +212,202 @@ function escapeHtml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
-function formatStep(ev) {
+function barLevelClass(pct) {
+  if (pct >= 95) return "bar-fill err";
+  if (pct >= 75) return "bar-fill warn";
+  return "bar-fill";
+}
+
+function extractExtraFields(ev, knownKeys) {
+  const extra = {};
+  for (const key of Object.keys(ev)) {
+    if (!ENVELOPE_KEYS.has(key) && !knownKeys.includes(key)) {
+      extra[key] = ev[key];
+    }
+  }
+  return Object.keys(extra).length ? extra : null;
+}
+
+function buildStepElement(ev) {
+  const wrapper = document.createElement("div");
   let cls = ev.type || "";
   let badge = "";
-  let body = "";
+  let contentHtml = "";
+  let knownKeys = [];
+
   if (ev.type === "llm") {
-    body = ev.output || "";
+    knownKeys = ["output"];
+    contentHtml = `<div class="step-body">${escapeHtml(ev.output ?? "")}</div>`;
   } else if (ev.type === "tool_call") {
-    body = `${ev.tool}(${JSON.stringify(ev.args || {})})`;
+    knownKeys = ["tool", "args"];
+    const body = `${ev.tool || "unknown"}(${JSON.stringify(ev.args || {})})`;
+    contentHtml = `<div class="step-body">${escapeHtml(body)}</div>`;
   } else if (ev.type === "policy_decision") {
+    knownKeys = ["decision", "reason"];
     cls = ev.decision || "policy_decision";
     const pcls = ev.decision === "allowed" ? "live" : (ev.decision === "blocked" ? "err" : "warn");
     badge = `<span class="pill ${pcls}">${escapeHtml(ev.decision || "")}</span>`;
-    body = ev.reason || "";
+    contentHtml = `<div class="step-body">${escapeHtml(ev.reason ?? "")}</div>`;
   } else if (ev.type === "tool_result") {
-    const raw = String(ev.result || "");
-    body = raw.length > 400 ? raw.slice(0, 400) + "\\n... (truncated)" : raw;
+    knownKeys = ["result"];
+    const raw = String(ev.result ?? "");
+    const firstLine = raw.split("\\n")[0];
+    let preview = firstLine.length > 100 ? firstLine.slice(0, 100) + "..." : firstLine;
+    if (!raw) {
+      preview = "(empty output)";
+    } else if (raw.length > 100 || raw.includes("\\n")) {
+      preview += ` (${raw.length} chars)`;
+    }
+    const displayBody = raw.length > 16384 ? raw.slice(0, 16384) + "\\n... (truncated at 16 KB)" : raw;
+    contentHtml = `<details class="result-details">
+      <summary>${escapeHtml(preview)}</summary>
+      <div class="step-body">${escapeHtml(displayBody)}</div>
+    </details>`;
   } else {
-    const copy = Object.assign({}, ev);
-    delete copy.kind; delete copy.ts; delete copy.run_id; delete copy.step; delete copy.type;
-    body = JSON.stringify(copy);
+    const payload = extractExtraFields(ev, []);
+    contentHtml = `<div class="step-body">${escapeHtml(JSON.stringify(payload || {}))}</div>`;
+    knownKeys = Object.keys(ev);
   }
-  return `<div class="step ${escapeHtml(cls)}">
-    <div class="step-head">
-      <span class="step-type">#${ev.step ?? "?"} ${escapeHtml(ev.type || "event")}</span>
+
+  const extra = extractExtraFields(ev, knownKeys);
+  const extraHtml = extra
+    ? `<div class="step-extra">${escapeHtml(JSON.stringify(extra))}</div>`
+    : "";
+
+  wrapper.className = `step ${cls}`;
+  wrapper.innerHTML = `<div class="step-head">
+      <span class="step-type">#${escapeHtml(ev.step ?? "?")} ${escapeHtml(ev.type || "event")}</span>
       ${badge}
     </div>
-    <div class="step-body">${escapeHtml(body)}</div>
-  </div>`;
+    ${contentHtml}
+    ${extraHtml}`;
+  return wrapper;
 }
 
-function render() {
-  const list = Array.from(runs.values());
-  emptyEl.style.display = list.length ? "none" : "block";
+function createRunCard(run) {
+  const card = document.createElement("section");
+  card.className = "card";
+  card.dataset.runId = run.runId;
+  card.innerHTML = `<div class="card-head">
+      <div class="card-top">
+        <span class="run-id"></span>
+        <span class="pill status-pill"></span>
+      </div>
+      <div class="task-title"></div>
+      <div class="meters">
+        <div class="meter-row">
+          <div class="meta"><span class="calls-label"></span></div>
+          <div class="bar-wrap"><div class="bar-fill calls-bar" style="width:0%"></div></div>
+        </div>
+        <div class="meter-row">
+          <div class="meta"><span class="time-label"></span></div>
+          <div class="bar-wrap"><div class="bar-fill time-bar" style="width:0%"></div></div>
+        </div>
+      </div>
+    </div>
+    <div class="steps"></div>`;
+
+  card.querySelector(".run-id").textContent = `run:${run.runId}`;
+  run.dom = {
+    card,
+    statusPill: card.querySelector(".status-pill"),
+    taskTitle: card.querySelector(".task-title"),
+    callsLabel: card.querySelector(".calls-label"),
+    callsBar: card.querySelector(".calls-bar"),
+    timeLabel: card.querySelector(".time-label"),
+    timeBar: card.querySelector(".time-bar"),
+    stepsEl: card.querySelector(".steps"),
+  };
+  return run.dom;
+}
+
+function updateHeaderStats(sortedRuns) {
+  emptyEl.style.display = sortedRuns.length ? "none" : "block";
   let active = 0;
   let blocked = 0;
-  for (const r of list) {
+  for (const r of sortedRuns) {
     if (r.status === "running") active++;
     blocked += r.blockedCount;
   }
-  statRuns.textContent = `${list.length} run${list.length === 1 ? "" : "s"}`;
+  statRuns.textContent = `${sortedRuns.length} run${sortedRuns.length === 1 ? "" : "s"}`;
   statActive.textContent = `${active} running`;
   statBlocked.textContent = `${blocked} blocked`;
+}
 
-  gridEl.innerHTML = list.map(r => {
-    const maxCalls = r.maxToolCalls || 0;
-    const pct = maxCalls > 0 ? Math.min(100, Math.round((r.toolCalls / maxCalls) * 100)) : 0;
-    const elapsed = r.endedAt
-      ? (r.endedAt - r.startedAt).toFixed(1)
-      : (Date.now() / 1000 - r.startedAt).toFixed(1);
-    const budgetText = maxCalls > 0 ? `${r.toolCalls}/${maxCalls} tool calls` : `${r.toolCalls} tool calls`;
-    return `<section class="card">
-      <div class="card-head">
-        <div class="card-top">
-          <span class="run-id">run:${escapeHtml(r.runId)}</span>
-          <span class="pill ${statusClass(r.status)}">${escapeHtml(r.status)}</span>
-        </div>
-        <div class="task-title">${escapeHtml(r.task || "(untitled task)")}</div>
-        <div class="meta"><span>${budgetText}</span><span>${elapsed}s</span></div>
-        <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%"></div></div>
-      </div>
-      <div class="steps">${r.steps.map(formatStep).join("")}</div>
-    </section>`;
-  }).join("");
+function updateTimeMeter(run) {
+  if (!run.dom) return;
+  const elapsed = Math.max(
+    0,
+    run.endedAt ? run.endedAt - run.startedAt : Date.now() / 1000 - run.startedAt
+  );
+  const maxSecs = run.maxSeconds;
+  if (typeof maxSecs === "number" && maxSecs > 0) {
+    const pct = Math.min(100, Math.round((elapsed / maxSecs) * 100));
+    run.dom.timeLabel.textContent = `time: ${elapsed.toFixed(1)}s / ${maxSecs}s`;
+    run.dom.timeBar.style.width = `${pct}%`;
+    run.dom.timeBar.className = `${barLevelClass(pct)} time-bar`;
+  } else {
+    run.dom.timeLabel.textContent = `time: ${elapsed.toFixed(1)}s`;
+    run.dom.timeBar.style.width = "0%";
+    run.dom.timeBar.className = "bar-fill time-bar";
+  }
+}
+
+function updateRunCard(run) {
+  const dom = run.dom || createRunCard(run);
+  dom.statusPill.className = `pill status-pill ${statusClass(run.status)}`;
+  dom.statusPill.textContent = run.status;
+  dom.taskTitle.textContent = run.task || "(untitled task)";
+
+  const maxCalls = run.maxToolCalls;
+  if (typeof maxCalls === "number" && maxCalls > 0) {
+    const pctCalls = Math.min(100, Math.round((run.toolCalls / maxCalls) * 100));
+    dom.callsLabel.textContent = `calls: ${run.toolCalls}/${maxCalls}`;
+    dom.callsBar.style.width = `${pctCalls}%`;
+    dom.callsBar.className = `${barLevelClass(pctCalls)} calls-bar`;
+  } else {
+    dom.callsLabel.textContent = `calls: ${run.toolCalls}`;
+    dom.callsBar.style.width = "0%";
+    dom.callsBar.className = "bar-fill calls-bar";
+  }
+
+  updateTimeMeter(run);
+
+  if (run.renderedCount < run.steps.length) {
+    const stepsEl = dom.stepsEl;
+    const atBottom = stepsEl.scrollHeight - stepsEl.scrollTop - stepsEl.clientHeight < 24;
+    const frag = document.createDocumentFragment();
+    for (let i = run.renderedCount; i < run.steps.length; i++) {
+      frag.appendChild(buildStepElement(run.steps[i]));
+    }
+    stepsEl.appendChild(frag);
+    run.renderedCount = run.steps.length;
+    if (atBottom) {
+      stepsEl.scrollTop = stepsEl.scrollHeight;
+    }
+  }
+}
+
+function syncGridOrder(sortedRuns) {
+  for (let idx = 0; idx < sortedRuns.length; idx++) {
+    const run = sortedRuns[idx];
+    const dom = run.dom || createRunCard(run);
+    const currentAtIdx = gridEl.children[idx] || null;
+    if (currentAtIdx !== dom.card) {
+      gridEl.insertBefore(dom.card, currentAtIdx);
+    }
+  }
+}
+
+function sortedRunList() {
+  return Array.from(runs.values()).sort(
+    (a, b) => a.startedAt - b.startedAt || a.runId.localeCompare(b.runId)
+  );
 }
 
 function ensureRun(runId, ts) {
@@ -237,11 +417,15 @@ function ensureRun(runId, ts) {
       task: "",
       status: "running",
       maxToolCalls: null,
+      maxSeconds: null,
       toolCalls: 0,
       blockedCount: 0,
       startedAt: ts || Date.now() / 1000,
       endedAt: null,
       steps: [],
+      seenSteps: new Set(),
+      renderedCount: 0,
+      dom: null,
     });
   }
   return runs.get(runId);
@@ -252,17 +436,30 @@ function handleEvent(ev) {
   if (ev.kind === "run_start") {
     run.task = ev.task || run.task;
     run.maxToolCalls = ev.max_tool_calls ?? run.maxToolCalls;
+    run.maxSeconds = ev.max_seconds ?? run.maxSeconds;
     run.startedAt = ev.ts || run.startedAt;
-    run.status = "running";
+    if (run.endedAt === null) {
+      run.status = "running";
+    }
   } else if (ev.kind === "run_end") {
     run.status = ev.status || "completed";
     run.endedAt = ev.ts || Date.now() / 1000;
   } else if (ev.kind === "trace_event") {
+    if (ev.step != null) {
+      if (run.seenSteps.has(ev.step)) {
+        return;
+      }
+      run.seenSteps.add(ev.step);
+    }
     run.steps.push(ev);
     if (ev.type === "tool_call") run.toolCalls++;
     if (ev.type === "policy_decision" && ev.decision === "blocked") run.blockedCount++;
   }
-  render();
+
+  const ordered = sortedRunList();
+  updateHeaderStats(ordered);
+  updateRunCard(run);
+  syncGridOrder(ordered);
 }
 
 const es = new EventSource("/events");
@@ -273,7 +470,9 @@ es.onmessage = (msg) => {
 };
 setInterval(() => {
   for (const r of runs.values()) {
-    if (r.status === "running") { render(); break; }
+    if (r.status === "running") {
+      updateTimeMeter(r);
+    }
   }
 }, 500);
 </script>
@@ -291,6 +490,9 @@ def iter_live_events(live_dir: Path, offsets: dict[Path, int]) -> list[dict[str,
     for path in sorted(live_dir.glob("*.jsonl")):
         offset = offsets.get(path, 0)
         try:
+            file_size = path.stat().st_size
+            if offset > file_size:
+                offset = 0
             with path.open("r", encoding="utf-8") as handle:
                 handle.seek(offset)
                 while True:
@@ -347,16 +549,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self) -> None:
-        if self.path == "/" or self.path.startswith("/?"):
+        parsed_path = urlsplit(self.path).path
+
+        if parsed_path == "/":
             body = DASHBOARD_HTML.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
 
-        if self.path == "/events":
+        if parsed_path == "/events":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
@@ -384,7 +589,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                         last_keepalive = time.monotonic()
                     server.stop_event.wait(0.2)
             except (BrokenPipeError, ConnectionResetError, OSError):
-                return
+                pass
+            finally:
+                self.close_connection = True
             return
 
         self.send_response(404)
@@ -397,7 +604,13 @@ def create_dashboard_server(
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> DashboardHTTPServer:
-    """Create a configured DashboardHTTPServer bound to host:port."""
+    """Create a configured DashboardHTTPServer bound offline to 127.0.0.1:port."""
+    if host != "127.0.0.1":
+        raise ValueError("dashboard must bind only to 127.0.0.1")
+    if port == 9999:
+        raise ValueError("port 9999 is reserved for the red-team blocked-host listener")
+    if not (0 <= port <= 65535):
+        raise ValueError(f"port must be between 0 and 65535 (got {port})")
     live_dir.mkdir(parents=True, exist_ok=True)
     return DashboardHTTPServer((host, port), DashboardHandler, live_dir=live_dir)
 

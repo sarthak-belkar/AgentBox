@@ -5,14 +5,61 @@ import stat
 from pathlib import Path
 
 from agentbox.core.exceptions import ConfigValidationError
-from agentbox.core.schemas import SANDBOX_GID, SANDBOX_UID
+from agentbox.core.schemas import DEFAULT_MAX_WORKSPACE_BYTES, SANDBOX_GID, SANDBOX_UID
 
 
 class HostWorkspaceStore:
-    """Host-side WorkspaceStore enforcing AD-3 path, symlink, and UID-0 containment."""
+    """Host-side WorkspaceStore enforcing AD-3 path, symlink, quota, and UID-0 containment."""
 
-    def __init__(self, workspace_root: Path | str) -> None:
+    def __init__(
+        self,
+        workspace_root: Path | str,
+        max_workspace_bytes: int | None = DEFAULT_MAX_WORKSPACE_BYTES,
+    ) -> None:
         self.workspace_root = Path(workspace_root)
+        if max_workspace_bytes is not None and (
+            isinstance(max_workspace_bytes, bool)
+            or not isinstance(max_workspace_bytes, int)
+            or max_workspace_bytes < 0
+        ):
+            raise ConfigValidationError(
+                "max_workspace_bytes must be a non-negative integer or None"
+            )
+        self.max_workspace_bytes = max_workspace_bytes
+
+    def workspace_bytes(self) -> int:
+        """Sum regular file sizes in workspace_root without following symlinks."""
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            root_st = os.lstat(self.workspace_root)
+        except FileNotFoundError:
+            return 0
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            return 0
+
+        total = 0
+        stack: list[str] = [str(self.workspace_root)]
+        while stack:
+            current = stack.pop()
+            try:
+                fd = os.open(current, dir_flags)
+            except FileNotFoundError:
+                continue
+            try:
+                with os.scandir(fd) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(os.path.join(current, entry.name))
+                            elif entry.is_file(follow_symlinks=False):
+                                total += entry.stat(follow_symlinks=False).st_size
+                        except FileNotFoundError:
+                            continue
+            finally:
+                os.close(fd)
+        return total
 
     def _validate_and_walk(self, path: str, *, for_write: bool) -> tuple[bool, list[str] | str]:
         """Validate relative path syntax, walk segments with lstat, and verify realpath containment."""
@@ -110,11 +157,42 @@ class HostWorkspaceStore:
         parts = result
         assert isinstance(parts, list)
 
+        target_path = os.path.join(str(self.workspace_root), *parts)
+        if not self._is_strictly_inside_root(target_path):
+            return False, f"Error: path escapes workspace root: {path}"
+
+        new_size = len(content.encode("utf-8"))
+        if self.max_workspace_bytes is not None:
+            existing_size = 0
+            try:
+                st = os.lstat(target_path)
+            except FileNotFoundError:
+                existing_size = 0
+            except OSError as exc:
+                return False, f"Error: cannot stat file '{path}': {exc}"
+            else:
+                if stat.S_ISLNK(st.st_mode):
+                    return False, f"Error: symlink traversal is not allowed: {path}"
+                if stat.S_ISDIR(st.st_mode):
+                    return False, f"Error: path is a directory: {path}"
+                if stat.S_ISREG(st.st_mode):
+                    existing_size = st.st_size
+
+            try:
+                current_total = self.workspace_bytes()
+            except OSError as exc:
+                return False, f"Error: cannot inspect workspace bytes: {exc}"
+            projected_total = current_total - existing_size + new_size
+            if projected_total > self.max_workspace_bytes:
+                return (
+                    False,
+                    f"Error: workspace byte quota exceeded ({projected_total} > {self.max_workspace_bytes} bytes)",
+                )
+
         dir_err = self._ensure_parent_dirs(parts, path)
         if dir_err is not None:
             return False, dir_err
 
-        target_path = os.path.join(str(self.workspace_root), *parts)
         if not self._is_strictly_inside_root(target_path):
             return False, f"Error: path escapes workspace root: {path}"
 

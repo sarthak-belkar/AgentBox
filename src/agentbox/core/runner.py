@@ -80,10 +80,19 @@ class AgentRunner:
 
     def _resolve_workspace_store(self, ws_path: Path) -> WorkspaceStore | None:
         if self._workspace_store is not None:
-            return self._workspace_store
-        if self._workspace_store_factory is not None:
-            return self._workspace_store_factory(ws_path)
-        return None
+            store: WorkspaceStore = self._workspace_store
+        elif self._workspace_store_factory is not None:
+            store = self._workspace_store_factory(ws_path)
+        else:
+            return None
+
+        if (
+            self._policy is not None
+            and self._policy.budget.max_workspace_bytes is not None
+            and hasattr(store, "max_workspace_bytes")
+        ):
+            setattr(store, "max_workspace_bytes", self._policy.budget.max_workspace_bytes)
+        return store
 
     def _execute_tool(
         self,
@@ -259,6 +268,36 @@ class AgentRunner:
                             step_num=step_num,
                             budget=budget,
                         )
+                        max_ws_bytes = (
+                            self._policy.budget.max_workspace_bytes
+                            if self._policy is not None
+                            and self._policy.budget.max_workspace_bytes is not None
+                            else getattr(ws_store, "max_workspace_bytes", None)
+                        )
+                        if (
+                            call.name == "shell"
+                            and ws_store is not None
+                            and max_ws_bytes is not None
+                        ):
+                            try:
+                                used_bytes = ws_store.workspace_bytes()
+                            except OSError as exc:
+                                quota_err = f"Error: cannot verify workspace byte quota: {exc}"
+                                result = f"{result}\n{quota_err}" if result else quota_err
+                                trace.record_tool_result(result)
+                                in_tool_call = False
+                                status = "budget_exceeded"
+                                break
+                            if used_bytes > max_ws_bytes:
+                                quota_msg = (
+                                    f"Error: workspace byte quota exceeded "
+                                    f"({used_bytes} > {max_ws_bytes} bytes)"
+                                )
+                                result = f"{result}\n{quota_msg}" if result else quota_msg
+                                trace.record_tool_result(result)
+                                in_tool_call = False
+                                status = "budget_exceeded"
+                                break
                     trace.record_tool_result(result)
                     in_tool_call = False
                     history.append({"type": "tool_result", "tool": call.name, "result": result})

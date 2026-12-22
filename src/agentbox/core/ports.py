@@ -26,6 +26,9 @@ class WorkspaceStore(Protocol):
     def write_file(self, path: str, content: str) -> str:
         ...
 
+    def workspace_bytes(self) -> int:
+        ...
+
 
 class SandboxRuntime(Protocol):
     """Port for executing an allowed shell command inside an isolated sandbox."""

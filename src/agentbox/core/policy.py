@@ -58,7 +58,20 @@ def _parse_budget(budget_raw: dict[str, Any]) -> BudgetConfig:
             "policy.yaml 'budget.max_seconds' must be a finite non-negative number"
         )
 
-    return BudgetConfig(max_tool_calls=raw_calls, max_seconds=float(raw_secs))
+    raw_ws_bytes = budget_raw.get("max_workspace_bytes")
+    max_workspace_bytes: int | None = None
+    if raw_ws_bytes is not None:
+        if isinstance(raw_ws_bytes, bool) or not isinstance(raw_ws_bytes, int) or raw_ws_bytes < 0:
+            raise ConfigValidationError(
+                "policy.yaml 'budget.max_workspace_bytes' must be a non-negative integer"
+            )
+        max_workspace_bytes = raw_ws_bytes
+
+    return BudgetConfig(
+        max_tool_calls=raw_calls,
+        max_seconds=float(raw_secs),
+        max_workspace_bytes=max_workspace_bytes,
+    )
 
 
 def load_policy(policy_path: Path) -> PolicyConfig:
