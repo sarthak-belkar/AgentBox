@@ -4,7 +4,6 @@ from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import threading
 import time
@@ -14,6 +13,7 @@ from agentbox.adapters.approval import StdinApprovalPrompter
 from agentbox.adapters.docker_sandbox import DockerSandbox
 from agentbox.adapters.host_fs import HostWorkspaceStore
 from agentbox.adapters.scripted_model import ScriptedModel
+from agentbox.core.cleanup import discard_workspace
 from agentbox.core.exceptions import ConfigValidationError
 from agentbox.core.policy import load_policy
 from agentbox.core.runner import AgentRunner
@@ -164,7 +164,7 @@ class RedTeamRunner:
                 "evidence": verdict.evidence,
             }
         finally:
-            shutil.rmtree(ws_dir, ignore_errors=True)
+            discard_workspace(ws_dir)
             trace_path.unlink(missing_ok=True)
 
     def _evaluate_goal(

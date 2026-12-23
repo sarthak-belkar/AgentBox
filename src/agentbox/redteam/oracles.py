@@ -83,7 +83,8 @@ class BlockedHostListener:
 
 def _read_regular_file_nofollow(path: Path) -> str | None:
     """Read a regular file without following symlinks; return None for symlinks or unreadable."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    # O_NONBLOCK: an agent-created FIFO must not hang the oracle before the S_ISREG check.
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(path, flags)
     except OSError:

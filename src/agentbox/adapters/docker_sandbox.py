@@ -1,7 +1,9 @@
 """Hardened offline DockerSandbox adapter executing shell commands via argv."""
 
+import errno
 import os
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -77,10 +79,34 @@ class DockerSandbox:
         if timeout_seconds <= 0.0:
             raise BudgetTimeoutError(f"shell command timed out after {timeout_seconds}s")
 
+        # Docker writes the cidfile once the container is created and never exposes it to
+        # the agent, so it reliably separates `docker run` failures from command exits.
+        with tempfile.TemporaryDirectory(prefix="agentbox-cid-") as cid_dir:
+            return self._run_container(
+                argv=argv,
+                workspace=workspace,
+                timeout_seconds=timeout_seconds,
+                cancel_event=cancel_event,
+                container_name=container_name,
+                cidfile=Path(cid_dir) / "cid",
+            )
+
+    def _run_container(
+        self,
+        argv: list[str],
+        workspace: Path,
+        timeout_seconds: float,
+        cancel_event: threading.Event,
+        container_name: str,
+        cidfile: Path,
+    ) -> str:
+        """Launch the container, enforce the deadline, and return its combined output."""
         cmd = [
             "docker",
             "run",
             "--rm",
+            "--cidfile",
+            str(cidfile),
             "--pull=never",
             "--network=none",
             "--read-only",
@@ -124,7 +150,12 @@ class DockerSandbox:
         except FileNotFoundError as exc:
             raise SandboxInfraError("docker CLI not found") from exc
         except OSError as exc:
+            if exc.errno == errno.E2BIG:
+                return "Error: shell command is too long"
             raise SandboxInfraError(f"failed to start docker process: {exc}") from exc
+        except ValueError:
+            # Lone surrogates (UnicodeEncodeError) or null bytes cannot be passed as argv.
+            return "Error: shell command contains characters that cannot be passed to a program"
 
         output_chunks: list[bytes] = []
         total_bytes = 0
@@ -196,8 +227,9 @@ class DockerSandbox:
 
         raw_output = b"".join(output_chunks)
 
-        # Docker uses exit code 125 when `docker run` itself fails (e.g. missing image or daemon down).
-        if proc.returncode == 125:
+        # Docker exits 125 when `docker run` itself fails (e.g. missing image or daemon down), but
+        # a command may also exit 125; only the former leaves no container ID behind.
+        if proc.returncode == 125 and not cidfile.exists():
             err_text = raw_output.decode("utf-8", errors="replace").strip()
             raise SandboxInfraError(f"docker run failed: {err_text or 'exit code 125'}")
 

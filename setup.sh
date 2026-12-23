@@ -11,7 +11,8 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
-if ! python3 -m venv --help >/dev/null 2>&1; then
+# Ubuntu ships the venv module without ensurepip, so `python3 -m venv --help` is not a valid check.
+if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then
     if command -v apt-get >/dev/null 2>&1; then
         if [ "$(id -u)" -eq 0 ]; then
             apt-get update && apt-get install -y --no-install-recommends python3-venv
@@ -24,8 +25,9 @@ if ! python3 -m venv --help >/dev/null 2>&1; then
     fi
 fi
 
-if [ ! -d "${SCRIPT_DIR}/.venv" ]; then
-    python3 -m venv "${SCRIPT_DIR}/.venv"
+# Also rebuilds a partial .venv left behind by an earlier failed run.
+if ! "${SCRIPT_DIR}/.venv/bin/python3" -m pip --version >/dev/null 2>&1; then
+    python3 -m venv --clear "${SCRIPT_DIR}/.venv"
 fi
 
 "${SCRIPT_DIR}/.venv/bin/pip" install --no-input "PyYAML==6.0.5" "pytest==9.2.0"

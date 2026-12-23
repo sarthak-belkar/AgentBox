@@ -3,7 +3,6 @@
 from collections.abc import Callable
 import os
 import shlex
-import shutil
 import tempfile
 import threading
 import uuid
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from agentbox.core.budget import BudgetTracker
+from agentbox.core.cleanup import discard_workspace
 from agentbox.core.exceptions import BudgetTimeoutError, RunCancelledError
 from agentbox.core.policy import PolicyEngine
 from agentbox.core.ports import ApprovalPrompter, Model, RunObserver, SandboxRuntime, WorkspaceStore
@@ -144,14 +144,20 @@ class AgentRunner:
         else:
             ws_path = workspace_dir
 
-        ws_store = self._resolve_workspace_store(ws_path)
-        if workspace_files:
-            if ws_store is not None:
-                ws_store.seed_files(workspace_files)
-            else:
-                self._seed_workspace_fallback(
-                    ws_path, workspace_files, chown_10001=chown_10001
-                )
+        try:
+            ws_store = self._resolve_workspace_store(ws_path)
+            if workspace_files:
+                if ws_store is not None:
+                    ws_store.seed_files(workspace_files)
+                else:
+                    self._seed_workspace_fallback(
+                        ws_path, workspace_files, chown_10001=chown_10001
+                    )
+        except Exception:
+            # run() has not been given ws_path yet, so it cannot clean up after a bad seed file.
+            if owns_workspace:
+                discard_workspace(ws_path)
+            raise
         return ws_path, ws_store, owns_workspace
 
     def _authorize_call(
@@ -320,6 +326,6 @@ class AgentRunner:
                 except Exception:
                     pass
             if owns_workspace and ws_path is not None:
-                shutil.rmtree(ws_path, ignore_errors=True)
+                discard_workspace(ws_path)
 
         return status
