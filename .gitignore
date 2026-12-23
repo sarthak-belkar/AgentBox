@@ -5,6 +5,7 @@ _bmad-output/
 skills-lock.json
 .tickets-folder-migration-backup-*/
 .v6-v7-migration-backup-*/
+.claude/
 
 # Python
 __pycache__/
